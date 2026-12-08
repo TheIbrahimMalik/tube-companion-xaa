@@ -1,14 +1,27 @@
 import { z } from 'zod';
-import { McpServer } from '@modelcontextprotocol/server';
-import { createMcpExpressApp } from '@modelcontextprotocol/express';
+import {
+  McpServer,
+  getOAuthProtectedResourceMetadataUrl,
+  requireScopes
+} from '@modelcontextprotocol/server';
+
+import {
+  createMcpExpressApp,
+  mcpAuthMetadataRouter,
+  requireBearerAuth
+} from '@modelcontextprotocol/express';
 import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
 import { LINES, STATIONS, SLANG, planJourney, fareFor, lineStatus, translateSlang } from './london.js';
 // SCOPES.READ = 'tube.read', SCOPES.OYSTER = 'oyster.use'
 import { SCOPES } from './auth.js';
 import { requestLogger } from './logger.js';
 
-// STEP 5 (TODO): this is one Oyster card for the whole world. Replace it with one card per traveller.
-const oyster = { balancePence: 1500, history: [] };
+// One card per traveller, keyed by their `sub` claim and created on first use.
+const oysterCards = new Map();
+function getCard(sub) {
+  if (!oysterCards.has(sub)) oysterCards.set(sub, { balancePence: 1500, history: [] });
+  return oysterCards.get(sub);
+}
 
 // The xaa.dev tester calls this server from the browser, so it must allow cross-origin requests.
 const CORS_ORIGINS = ['https://xaa.dev', 'https://app.xaa.dev'];
@@ -85,12 +98,15 @@ function createMcpServer() {
     },
   );
 
-  // --- Personal: these should only work for the logged-in traveller ---------
-  // STEP 4 (TODO): require the oyster.use scope on all four tools below.
-  // STEP 5 (TODO): use the calling traveller's card instead of the global `oyster`.
+  // --- Personal: require oyster.use; each tool operates on the calling traveller's card. ---
 
-  server.registerTool('oyster_balance', { description: 'Check the Oyster card balance' }, async () =>
-    asText({ balance: pounds(oyster.balancePence) }),
+  server.registerTool(
+    'oyster_balance',
+    { description: 'Check the Oyster card balance', scopeChallenge: requireScopes(SCOPES.OYSTER) },
+    async (ctx) => {
+      const oyster = getCard(ctx.http.authInfo.extra.sub);
+      return asText({ balance: pounds(oyster.balancePence) });
+    },
   );
 
   server.registerTool(
@@ -98,8 +114,10 @@ function createMcpServer() {
     {
       description: 'Add money to the Oyster card',
       inputSchema: z.object({ amount: z.number().min(1).max(50).describe('Amount in pounds, £1 to £50') }),
+      scopeChallenge: requireScopes(SCOPES.OYSTER),
     },
-    async ({ amount }) => {
+    async ({ amount }, ctx) => {
+      const oyster = getCard(ctx.http.authInfo.extra.sub);
       oyster.balancePence += Math.round(amount * 100);
       return asText({ balance: pounds(oyster.balancePence) });
     },
@@ -110,8 +128,10 @@ function createMcpServer() {
     {
       description: 'Take a journey: plans the route and charges the Oyster card',
       inputSchema: z.object({ from: z.string(), to: z.string() }),
+      scopeChallenge: requireScopes(SCOPES.OYSTER),
     },
-    async ({ from, to }) => {
+    async ({ from, to }, ctx) => {
+      const oyster = getCard(ctx.http.authInfo.extra.sub);
       const journey = planJourney(from, to);
       if (!journey) return asError(`Couldn't find a route from "${from}" to "${to}".`);
       const fare = fareFor(journey);
@@ -124,8 +144,13 @@ function createMcpServer() {
     },
   );
 
-  server.registerTool('travel_history', { description: 'List journeys taken on the Oyster card' }, async () =>
-    asText(oyster.history.length ? oyster.history : 'No journeys yet.'),
+  server.registerTool(
+    'travel_history',
+    { description: 'List journeys taken on the Oyster card', scopeChallenge: requireScopes(SCOPES.OYSTER) },
+    async (ctx) => {
+      const oyster = getCard(ctx.http.authInfo.extra.sub);
+      return asText(oyster.history.length ? oyster.history : 'No journeys yet.');
+    },
   );
 
   return server;
@@ -149,19 +174,24 @@ export function createApp({ resourceUrl, authServerMetadata, verifier, allowedHo
   // Also served under /mcp because the wizard may resolve the health path against the MCP URL.
   app.get(['/health', '/mcp/health'], (_req, res) => res.json({ status: 'ok' }));
 
-  // STEP 2 (TODO): publish /.well-known/oauth-protected-resource so agents can discover the Authorization Server.
-  //   Hint: app.use(mcpAuthMetadataRouter({ oauthMetadata: authServerMetadata, resourceServerUrl,
-  //                  scopesSupported: Object.values(SCOPES), resourceName: 'Tube Companion' }))
-  //   from '@modelcontextprotocol/express'.
+  // RFC 9728: publish protected-resource metadata so agents can auto-discover the Authorization Server.
+  app.use(mcpAuthMetadataRouter({
+    oauthMetadata: authServerMetadata,
+    resourceServerUrl,
+    scopesSupported: Object.values(SCOPES),
+    resourceName: 'Tube Companion',
+  }));
 
-  // STEP 3 (TODO): create `authenticate` with requireBearerAuth (from '@modelcontextprotocol/express'):
-  //   { verifier, expectedResource: resourceServerUrl, requiredScopes: [SCOPES.READ],
-  //     resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(resourceServerUrl) }
-  //   getOAuthProtectedResourceMetadataUrl comes from '@modelcontextprotocol/server'.
-  //   Then put it in front of POST /mcp below.
+  // Guard every MCP request: validates the bearer token and enforces the minimum tube.read scope.
+  const authenticate = requireBearerAuth({
+    verifier,
+    expectedResource: resourceServerUrl,
+    requiredScopes: [SCOPES.READ],
+    resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(resourceServerUrl),
+  });
 
   // Stateless StreamableHTTP: a fresh server + transport per request.
-  app.post('/mcp', async (req, res) => {
+  app.post('/mcp', authenticate, async (req, res) => {
     const server = createMcpServer();
     const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on('close', () => {

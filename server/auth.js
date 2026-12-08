@@ -23,31 +23,45 @@ export async function fetchAuthServerMetadata(authUrl) {
 // --- STEP 1: your turn ---------------------------------------------------------
 
 /**
- * Builds the verifier that the MCP SDK's requireBearerAuth calls with every bearer token.
+ * Returns the token verifier consumed by requireBearerAuth on every request.
  *
- * TODO: implement verifyAccessToken(token). It must:
- *   1. Verify the token with jose's jwtVerify(token, jwks, { issuer, algorithms: ['RS256'] }).
- *      That checks the signature, `iss` and `exp`.
- *   2. If verification throws, throw
- *      new OAuthError(OAuthErrorCode.InvalidToken, `Token rejected: ${err.code ?? err.message}`).
- *      The SDK turns that into a 401 with a WWW-Authenticate challenge.
- *   3. Otherwise return AuthInfo:
- *      {
- *        token,
- *        clientId: payload.client_id ?? '',
- *        scopes: the space-separated `scope` claim, split into an array,
- *        expiresAt: payload.exp,
- *        resource: new URL(aud),   // `aud` may be a string or an array: use the first entry
- *        extra: { sub: payload.sub },  // identifies the traveller, e.g. "customer1:alice@example.com"
- *      }
+ * Validates the RS256 signature against the Authorization Server's JWKS, and
+ * checks issuer, expiry, and required claims (exp, sub, aud). On failure it
+ * throws OAuthError(InvalidToken) so the SDK returns a 401 with a
+ * WWW-Authenticate challenge. On success it returns an AuthInfo object
+ * containing the token's scopes, the resource URL (from aud), and the subject
+ * in extra.sub for per-traveller isolation.
  *
  * @param {{ issuer: string, jwks: Parameters<typeof jwtVerify>[1] }} options
  */
 export function createTokenVerifier({ issuer, jwks }) {
   return {
-    async verifyAccessToken(_token) {
-      // Remove this line and write the real thing. OAuthError and OAuthErrorCode are imported for you.
-      throw new OAuthError(OAuthErrorCode.InvalidToken, 'TODO: implement verifyAccessToken in server/auth.js');
+    async verifyAccessToken(token) {
+      try {
+        const { payload } = await jwtVerify(token, jwks, {
+          issuer,
+          algorithms: ['RS256'],
+          requiredClaims: ['exp', 'sub', 'aud'],
+        });
+
+        const aud = Array.isArray(payload.aud)
+          ? payload.aud[0]
+          : payload.aud;
+
+        return {
+          token,
+          clientId: payload.client_id ?? '',
+          scopes: (payload.scope ?? '').split(' ').filter(Boolean),
+          expiresAt: payload.exp,
+          resource: new URL(aud),
+          extra: { sub: payload.sub },
+        };
+      } catch (err) {
+        throw new OAuthError(
+          OAuthErrorCode.InvalidToken,
+          `Token rejected: ${err.code ?? err.message}`
+        );
+      }
     },
   };
 }
